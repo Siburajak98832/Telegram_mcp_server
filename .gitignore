@@ -1,0 +1,21 @@
+# Environment secrets
+.env
+.env.*
+
+# Python virtual environments
+.telegram/
+venv/
+.venv/
+
+# Telegram session data
+data/sessions/
+*.session
+*.session-journal
+
+# Python cache
+__pycache__/
+*.pyc
+
+# IDE files
+.vscode/
+.idea/

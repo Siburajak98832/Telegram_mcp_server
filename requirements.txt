@@ -1,0 +1,4 @@
+fastmcp
+telethon
+python-dotenv
+cryptography
