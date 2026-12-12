@@ -1,4 +1,8 @@
-fastmcp
-telethon
-python-dotenv
-cryptography
+
+fastmcp==4.2.8
+telethon==1.46.0
+SQLAlchemy==2.1.10
+psycopg2-binary==2.9.13
+cryptography==51.0.1
+python-dotenv==1.2.4
+py-key-value-aio[disk]==0.5.0

@@ -19,3 +19,21 @@ __pycache__/
 # IDE files
 .vscode/
 .idea/
+
+# OAuth token cache
+data/oauth_tokens/
+
+/*_test.py
+# Local development and migration utilities
+/inspect_telegram_table.py
+/migrate_account_key.py
+/migrate_existing_telegram_session.py
+/oauth_client.py
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
