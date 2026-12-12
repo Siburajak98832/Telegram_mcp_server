@@ -19,13 +19,12 @@ class Settings:
     @classmethod
     def validate(cls):
         if not cls.API_ID or not cls.API_HASH:
-            raise ValueError(
-                "Telegram API credentials are missing. "
-                "Check TELEGRAM_API_ID and TELEGRAM_API_HASH in .env"
-            )
+            raise ValueError("Missing Telegram API credentials.")
 
         cls.API_ID = int(cls.API_ID)
-        cls.SESSION_DIR.mkdir(parents=True, exist_ok=True)
+
+        if os.getenv("MCP_TRANSPORT", "stdio").lower() == "stdio":
+            cls.SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
 
 settings = Settings()
