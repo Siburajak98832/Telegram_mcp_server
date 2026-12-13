@@ -24,6 +24,7 @@ from telegram_mcp.tools.telegram_tools import (
     telegram_request_login_code,
     telegram_complete_login,
     telegram_login_status,
+    telegram_disconnect,
 )
 
 
@@ -154,6 +155,12 @@ async def telegram_login_complete(
 async def telegram_login_status_check():
     """Check whether the authenticated user has connected their Telegram account."""
     return await telegram_login_status()
+
+    
+@mcp.tool()
+async def telegram_disconnect_account():
+    """Permanently disconnect Telegram and delete the saved session."""
+    return await telegram_disconnect()
 
 
 # --------------------------------------------------

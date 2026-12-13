@@ -582,6 +582,24 @@ async def telegram_login_status():
     }
 
 
+async def telegram_disconnect():
+    """Permanently disconnect the authenticated user's Telegram account."""
+
+    account_id = get_current_account_id()
+
+    result = await session_manager.delete_connection(account_id)
+
+    # Clear pending message confirmations belonging to this user.
+    for key in list(pending_message_requests.keys()):
+        if key[0] == account_id:
+            pending_message_requests.pop(key, None)
+
+    return result
+
+
+
+
+
 
 async def get_recent_chats(contact: str, limit: int = 10):
     """

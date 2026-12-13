@@ -10,6 +10,7 @@ from telethon.sessions import StringSession
 from telegram_mcp.storage.repository import (
     save_telegram_session,
     load_telegram_session,
+    delete_telegram_account,
 )
 from telethon.errors import SessionPasswordNeededError
 
@@ -211,6 +212,45 @@ class TelegramSessionManager:
 
             self.clients.pop(account_id, None)
             self.pending_logins.pop(account_id, None)
+
+
+    async def delete_connection(self, account_id: str):
+        """Permanently disconnect Telegram and delete the saved session."""
+
+        if account_id == "default":
+            raise ValueError("Cannot delete the local default session.")
+
+        lock = self._get_account_lock(account_id)
+
+        async with lock:
+            # Delete the saved Telegram session from Supabase.
+            deleted = await asyncio.to_thread(
+                delete_telegram_account,
+                account_id,
+            )
+
+            # Disconnect the active Telegram client without saving its session.
+            client = self.clients.get(account_id)
+
+            if client:
+                if client.is_connected():
+                    await client.disconnect()
+
+                self.clients.pop(account_id, None)
+
+            # Clear pending login information.
+            self.pending_logins.pop(account_id, None)
+
+            if not deleted:
+                return {
+                    "status": "not_found",
+                    "message": "No saved Telegram session was found for this account."
+                }
+
+            return {
+                "status": "disconnected",
+                "message": "Telegram account disconnected and saved session deleted."
+            }
 
     async def disconnect_all(self):
         """Disconnect all managed accounts."""
