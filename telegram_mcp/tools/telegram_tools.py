@@ -878,6 +878,7 @@ async def telegram_search_files(
 
     return results
 
+
 async def telegram_get_file(
     message_id: int,
     channel_id: int = None,
@@ -886,6 +887,7 @@ async def telegram_get_file(
 ):
     """Retrieve an original Telegram document or image."""
 
+    # Validate that exactly one target is provided.
     target_count = sum([
         channel_id is not None,
         contact is not None,
@@ -903,9 +905,11 @@ async def telegram_get_file(
     if contact is not None and not contact.strip():
         raise ValueError("Contact cannot be empty.")
 
+    # Get the authenticated Telegram client.
     account_id = get_current_account_id()
     client = await session_manager.get_client(account_id)
 
+    # Resolve the target chat.
     if saved_messages:
         entity = "me"
 
@@ -918,11 +922,13 @@ async def telegram_get_file(
     else:
         entity = await client.get_entity(contact)
 
+    # Retrieve the requested message.
     message = await client.get_messages(entity, ids=message_id)
 
     if not message:
         raise ValueError("Message not found in the specified chat.")
 
+    # Check whether the message contains supported media.
     media_type = get_media_type(message)
 
     if media_type not in ("photo", "document"):
@@ -937,6 +943,7 @@ async def telegram_get_file(
         or (mime_type and mime_type.startswith("image/"))
     )
 
+    # Determine the filename.
     filename = (
         message.file.name
         if message.file and message.file.name
@@ -947,6 +954,7 @@ async def telegram_get_file(
 
     extension = Path(filename).suffix.lstrip(".").lower()
 
+    # Add an extension if the filename does not have one.
     if not extension:
         if is_image:
             extension = {
@@ -962,11 +970,13 @@ async def telegram_get_file(
 
         filename = f"{filename}.{extension}"
 
+    # Download the original file bytes.
     file_data = await client.download_media(message, file=bytes)
 
     if not file_data:
         raise ValueError("Telegram could not download this file.")
 
+    # Return images using FastMCP Image.
     if is_image:
         image_format = (
             mime_type.split("/", 1)[1].lower()
@@ -982,9 +992,16 @@ async def telegram_get_file(
             format=image_format,
         )
 
+    # Return documents using FastMCP File.
+    # Use the file extension instead of the complete MIME type.
+    file_format = Path(filename).suffix.lstrip(".").lower()
+
+    if not file_format and mime_type and "/" in mime_type:
+        file_format = mime_type.split("/", 1)[1].lower()
+
     return File(
         data=file_data,
-        format=mime_type or "application/octet-stream",
+        format=file_format or "bin",
         name=filename,
     )
 
