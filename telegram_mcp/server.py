@@ -25,6 +25,9 @@ from telegram_mcp.tools.telegram_tools import (
     telegram_complete_login,
     telegram_login_status,
     telegram_disconnect,
+    telegram_get_file,
+    telegram_search_files,
+    telegram_saved_messages,
 )
 
 
@@ -161,6 +164,73 @@ async def telegram_login_status_check():
 async def telegram_disconnect_account():
     """Permanently disconnect Telegram and delete the saved session."""
     return await telegram_disconnect()
+
+@mcp.tool()
+async def search_telegram_files(
+    channel_id: int = None,
+    contact: str = None,
+    saved_messages: bool = False,
+    file_type: str = "all",
+    date_from: str = None,
+    date_to: str = None,
+    limit: int = 50,
+):
+    """Search documents and images in a Telegram channel, private chat, or Saved Messages."""
+    return await telegram_search_files(
+        channel_id=channel_id,
+        contact=contact,
+        saved_messages=saved_messages,
+        file_type=file_type,
+        date_from=date_from,
+        date_to=date_to,
+        limit=limit,
+    )
+
+
+@mcp.tool()
+async def get_telegram_file(
+    message_id: int,
+    channel_id: int = None,
+    contact: str = None,
+    saved_messages: bool = False,
+):
+    """Retrieve an original Telegram document or image."""
+    return await telegram_get_file(
+        message_id=message_id,
+        channel_id=channel_id,
+        contact=contact,
+        saved_messages=saved_messages,
+    )
+
+
+
+@mcp.tool()
+async def saved_telegram_messages(
+    action: str,
+    limit: int = 10,
+    query: str = None,
+    text: str = None,
+    source_chat: str = None,
+    source_message_id: int = None,
+    filename: str = None,
+    file_data_base64: str = None,
+    mime_type: str = None,
+):
+    """Retrieve, search, and save messages and files in Telegram Saved Messages."""
+
+    return await telegram_saved_messages(
+        action=action,
+        limit=limit,
+        query=query,
+        text=text,
+        source_chat=source_chat,
+        source_message_id=source_message_id,
+        filename=filename,
+        file_data_base64=file_data_base64,
+        mime_type=mime_type,
+    )
+
+
 
 
 # --------------------------------------------------

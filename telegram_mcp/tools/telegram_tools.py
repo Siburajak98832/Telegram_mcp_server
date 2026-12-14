@@ -2,8 +2,12 @@
 import os
 import secrets
 import asyncio
-
+# import tempfile
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from fastmcp.utilities.types import File, Image
+import base64
+from io import BytesIO
 
 from fastmcp.server.dependencies import get_access_token
 from telethon.tl.types import (
@@ -714,3 +718,496 @@ async def get_recent_chats(contact: str, limit: int = 10):
         "messages_count": len(messages),
         "messages": messages,
     }
+
+
+
+async def telegram_search_files(
+    channel_id: int = None,
+    contact: str = None,
+    saved_messages: bool = False,
+    file_type: str = "all",
+    date_from: str = None,
+    date_to: str = None,
+    limit: int = 50,
+):
+    """Search documents and images in a Telegram channel, private chat, or Saved Messages."""
+
+    target_count = sum([
+        channel_id is not None,
+        contact is not None,
+        saved_messages,
+    ])
+
+    if target_count != 1:
+        raise ValueError(
+            "Provide exactly one target: channel_id, contact, or saved_messages=True."
+        )
+
+    if contact is not None and not contact.strip():
+        raise ValueError("Contact cannot be empty.")
+
+    if file_type not in ("all", "document", "image"):
+        raise ValueError("file_type must be all, document, or image.")
+
+    if not 1 <= limit <= 100:
+        raise ValueError("Limit must be between 1 and 100.")
+
+    # Parse date filters. Date-only date_to values include the entire day.
+    start_date = None
+    end_date = None
+    end_date_exclusive = None
+
+    def parse_date(value, is_end=False):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError(
+                "Dates must use ISO format, such as YYYY-MM-DD or "
+                "YYYY-MM-DDTHH:MM:SS+00:00."
+            )
+
+        if len(value) == 10:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+            if is_end:
+                parsed += timedelta(days=1)
+        elif parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        else:
+            parsed = parsed.astimezone(timezone.utc)
+
+        return parsed
+
+    if date_from:
+        start_date = parse_date(date_from)
+
+    if date_to:
+        parsed_end = parse_date(date_to, is_end=True)
+
+        if len(date_to) == 10:
+            end_date_exclusive = parsed_end
+        else:
+            end_date = parsed_end
+
+    if start_date and end_date_exclusive and start_date >= end_date_exclusive:
+        raise ValueError("date_from cannot be later than date_to.")
+
+    if start_date and end_date and start_date > end_date:
+        raise ValueError("date_from cannot be later than date_to.")
+
+    account_id = get_current_account_id()
+    client = await session_manager.get_client(account_id)
+
+    if saved_messages:
+        entity = "me"
+
+    elif channel_id is not None:
+        entity = await client.get_entity(channel_id)
+
+        if not isinstance(entity, Channel) or not entity.broadcast:
+            raise ValueError("The supplied ID is not a broadcast channel.")
+
+    else:
+        entity = await client.get_entity(contact)
+
+    results = []
+
+    # Searches the latest 500 messages in the selected chat.
+    async for message in client.iter_messages(entity, limit=500):
+
+        if not message.media:
+            continue
+
+        message_date = message.date
+
+        if start_date and message_date < start_date:
+            continue
+
+        if end_date_exclusive and message_date >= end_date_exclusive:
+            continue
+
+        if end_date and message_date > end_date:
+            continue
+
+        media_type = get_media_type(message)
+
+        if media_type not in ("photo", "document"):
+            continue
+
+        document = getattr(message, "document", None)
+        mime_type = document.mime_type if document else None
+
+        is_image = (
+            media_type == "photo"
+            or (mime_type and mime_type.startswith("image/"))
+        )
+
+        if file_type == "image" and not is_image:
+            continue
+
+        if file_type == "document" and is_image:
+            continue
+
+        filename = (
+            message.file.name
+            if message.file and message.file.name
+            else f"telegram_photo_{message.id}.jpg"
+            if media_type == "photo"
+            else f"telegram_file_{message.id}"
+        )
+
+        results.append({
+            "message_id": message.id,
+            "chat_id": message.chat_id,
+            "chat_title": (
+                "Saved Messages"
+                if saved_messages
+                else getattr(entity, "title", None)
+                or getattr(entity, "first_name", None)
+                or str(entity.id)
+            ),
+            "filename": filename,
+            "file_type": "image" if is_image else "document",
+            "mime_type": mime_type,
+            "size_bytes": message.file.size if message.file else None,
+            "date": message_date.isoformat() if message_date else None,
+        })
+
+        if len(results) >= limit:
+            break
+
+    return results
+
+async def telegram_get_file(
+    message_id: int,
+    channel_id: int = None,
+    contact: str = None,
+    saved_messages: bool = False,
+):
+    """Retrieve an original Telegram document or image."""
+
+    target_count = sum([
+        channel_id is not None,
+        contact is not None,
+        saved_messages,
+    ])
+
+    if target_count != 1:
+        raise ValueError(
+            "Provide exactly one target: channel_id, contact, or saved_messages=True."
+        )
+
+    if message_id <= 0:
+        raise ValueError("message_id must be a positive integer.")
+
+    if contact is not None and not contact.strip():
+        raise ValueError("Contact cannot be empty.")
+
+    account_id = get_current_account_id()
+    client = await session_manager.get_client(account_id)
+
+    if saved_messages:
+        entity = "me"
+
+    elif channel_id is not None:
+        entity = await client.get_entity(channel_id)
+
+        if not isinstance(entity, Channel) or not entity.broadcast:
+            raise ValueError("The supplied ID is not a broadcast channel.")
+
+    else:
+        entity = await client.get_entity(contact)
+
+    message = await client.get_messages(entity, ids=message_id)
+
+    if not message:
+        raise ValueError("Message not found in the specified chat.")
+
+    media_type = get_media_type(message)
+
+    if media_type not in ("photo", "document"):
+        raise ValueError(
+            "This message does not contain a supported file or image."
+        )
+
+    mime_type = message.file.mime_type if message.file else None
+
+    is_image = (
+        media_type == "photo"
+        or (mime_type and mime_type.startswith("image/"))
+    )
+
+    filename = (
+        message.file.name
+        if message.file and message.file.name
+        else f"telegram_photo_{message.id}.jpg"
+        if is_image
+        else f"telegram_file_{message.id}"
+    )
+
+    extension = Path(filename).suffix.lstrip(".").lower()
+
+    if not extension:
+        if is_image:
+            extension = {
+                "image/jpeg": "jpg",
+                "image/png": "png",
+                "image/gif": "gif",
+                "image/webp": "webp",
+                "image/bmp": "bmp",
+                "image/tiff": "tiff",
+            }.get(mime_type, "jpg")
+        else:
+            extension = "bin"
+
+        filename = f"{filename}.{extension}"
+
+    file_data = await client.download_media(message, file=bytes)
+
+    if not file_data:
+        raise ValueError("Telegram could not download this file.")
+
+    if is_image:
+        image_format = (
+            mime_type.split("/", 1)[1].lower()
+            if mime_type and mime_type.startswith("image/")
+            else extension
+        )
+
+        if image_format in ("jpg", "jpe"):
+            image_format = "jpeg"
+
+        return Image(
+            data=file_data,
+            format=image_format,
+        )
+
+    return File(
+        data=file_data,
+        format=mime_type or "application/octet-stream",
+        name=filename,
+    )
+
+
+
+async def telegram_saved_messages(
+    action: str,
+    limit: int = 10,
+    query: str = None,
+    text: str = None,
+    source_chat: str = None,
+    source_message_id: int = None,
+    filename: str = None,
+    file_data_base64: str = None,
+    mime_type: str = None,
+):
+    """
+    Retrieve, search, and save messages and files in Telegram Saved Messages.
+
+    Actions:
+    - get: Retrieve recent saved messages.
+    - search: Search saved messages by text.
+    - save_text: Save new text.
+    - save_file: Forward an existing file or upload a new Base64 file.
+    """
+
+    if action not in ("get", "search", "save_text", "save_file"):
+        raise ValueError(
+            "Action must be get, search, save_text, or save_file."
+        )
+
+    account_id = get_current_account_id()
+    client = await session_manager.get_client(account_id)
+
+    # Action 1: Retrieve recent Saved Messages.
+    if action == "get":
+
+        if not 1 <= limit <= 100:
+            raise ValueError("Limit must be between 1 and 100.")
+
+        messages = await client.get_messages("me", limit=limit)
+
+        return [
+            {
+                "message_id": msg.id,
+                "text": msg.message,
+                "date": msg.date.isoformat() if msg.date else None,
+                "media_type": get_media_type(msg),
+                "filename": msg.file.name if msg.file else None,
+            }
+            for msg in messages
+        ]
+
+    # Action 2: Search Saved Messages.
+    if action == "search":
+
+        if not query or not query.strip():
+            raise ValueError("Provide a search query.")
+
+        if not 1 <= limit <= 100:
+            raise ValueError("Limit must be between 1 and 100.")
+
+        matches = []
+
+        async for msg in client.iter_messages(
+            "me",
+            limit=500,
+            search=query,
+        ):
+            matches.append({
+                "message_id": msg.id,
+                "text": msg.message,
+                "date": msg.date.isoformat() if msg.date else None,
+                "media_type": get_media_type(msg),
+                "filename": msg.file.name if msg.file else None,
+            })
+
+            if len(matches) >= limit:
+                break
+
+        return matches
+
+    # Action 3: Save new text.
+    if action == "save_text":
+
+        if not text or not text.strip():
+            raise ValueError("Text cannot be empty.")
+
+        sent = await client.send_message("me", text)
+
+        return {
+            "success": True,
+            "message_id": sent.id,
+            "message": "Text saved to Telegram Saved Messages.",
+        }
+
+    # Action 4: Save a file.
+    if action == "save_file":
+
+        forward_requested = (
+            source_chat is not None
+            or source_message_id is not None
+        )
+
+        upload_requested = (
+            filename is not None
+            or file_data_base64 is not None
+        )
+
+        if forward_requested and upload_requested:
+            raise ValueError(
+                "Choose either forwarding an existing file or uploading a new file."
+            )
+
+        # Validate forwarding parameters.
+        if forward_requested:
+
+            if not source_chat or source_message_id is None:
+                raise ValueError(
+                    "Both source_chat and source_message_id are required for forwarding."
+                )
+
+            if source_message_id <= 0:
+                raise ValueError("source_message_id must be positive.")
+
+            # Find the original message.
+            source_message = await client.get_messages(
+                source_chat,
+                ids=source_message_id,
+            )
+
+            if not source_message:
+                raise ValueError("Source message not found.")
+
+            source_media_type = get_media_type(source_message)
+
+            if source_media_type not in ("photo", "document"):
+                raise ValueError(
+                    "The source message must contain a document or image."
+                )
+
+            # Forward the original message to Saved Messages.
+            forwarded = await client.forward_messages(
+                "me",
+                source_message_id,
+                source_chat,
+            )
+
+            if not forwarded:
+                raise ValueError("Telegram could not forward the file.")
+
+            if isinstance(forwarded, (list, tuple)):
+                forwarded = forwarded[0]
+            if not forwarded:
+                raise ValueError("Telegram did not return the forwarded message.")
+
+            return {
+                "success": True,
+                "message_id": forwarded.id,
+                "message": "File forwarded to Telegram Saved Messages.",
+            }
+
+        # Validate new file upload parameters.
+        if upload_requested:
+
+            if not filename or not filename.strip():
+                raise ValueError("A valid filename is required.")
+
+            if not file_data_base64 or not file_data_base64.strip():
+                raise ValueError("Base64 file content is required.")
+
+            # Check encoded size before decoding.
+            if len(file_data_base64) > 14_000_000:
+                raise ValueError(
+                    "File is too large. Maximum upload size is 10 MB."
+                )
+
+            try:
+                file_bytes = base64.b64decode(
+                    file_data_base64,
+                    validate=True,
+                )
+            except Exception:
+                raise ValueError("Invalid Base64 file content.")
+
+            # Check actual decoded file size.
+            if len(file_bytes) > 10 * 1024 * 1024:
+                raise ValueError(
+                    "File exceeds the 10 MB upload limit."
+                )
+
+            if not file_bytes:
+                raise ValueError("The uploaded file is empty.")
+
+            # Create an in-memory file with its original filename.
+            file_buffer = BytesIO(file_bytes)
+            file_buffer.name = filename
+
+            sent = await client.send_file(
+                "me",
+                file=file_buffer,
+                mime_type=mime_type,
+            )
+
+            if not sent:
+                raise ValueError("Telegram could not upload the file.")
+
+            if isinstance(sent, (list, tuple)):
+                if not sent:
+                    raise ValueError("Telegram did not return the uploaded message.")
+                sent = sent[0]
+
+            if not sent:
+                raise ValueError("Telegram did not return the uploaded message.")
+
+            return {
+                "success": True,
+                "message_id": sent.id,
+                "filename": filename,
+                "message": "File uploaded to Telegram Saved Messages.",
+            }
+
+        raise ValueError(
+            "For save_file, provide either source_chat and "
+            "source_message_id, or filename and file_data_base64."
+        )
