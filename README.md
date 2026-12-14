@@ -1,6 +1,6 @@
 # Telegram Knowledge MCP Server
 
-A multi-user Telegram integration that allows AI assistants to interact with Telegram accounts through the **Model Context Protocol (MCP)**. Built with Python, FastMCP, and Telethon, it enables assistants to retrieve messages, browse channels, access conversations, search contacts, and send messages with explicit user confirmation.
+A multi-user Telegram integration that allows AI assistants to interact with Telegram accounts through the **Model Context Protocol (MCP)**. Built with Python, FastMCP, and Telethon, it enables assistants to retrieve messages, browse channels, access conversations, search contacts, find documents and images, manage Saved Messages, and send messages with explicit user confirmation.
 
 The server supports persistent, encrypted Telegram sessions, allowing users to reconnect to their Telegram accounts without repeating authentication after every server restart.
 
@@ -17,12 +17,16 @@ The server supports persistent, encrypted Telegram sessions, allowing users to r
 - **Two-Factor Authentication:** Support Telegram 2FA when enabled.
 - **Persistent Sessions:** Store encrypted Telegram session data in Supabase PostgreSQL.
 - **Multi-user Support:** Maintain separate Telegram sessions for different authenticated users.
+- **File and Image Search:** Search for documents and images in Telegram channels, private conversations, and Saved Messages.
+- **File Retrieval:** Retrieve original Telegram documents and images.
+- **Saved Messages Management:** Retrieve, search, and save text messages and files in Telegram Saved Messages.
+- **File Forwarding and Uploading:** Forward existing Telegram media to Saved Messages or upload new files.
 - **Permanent Disconnect:** Disconnect the Telegram client and delete the user's saved encrypted session.
 - **Authorization Protection:** Prevent access to Telegram tools when the user is not authenticated.
 
 ## Available MCP Tools
 
-The server exposes 13 tools, organized into the following categories.
+The server exposes **16 MCP tools**, organized into the following categories.
 
 ### 1. Account and Authentication
 
@@ -56,7 +60,29 @@ The server exposes 13 tools, organized into the following categories.
 | `telegram_prepare_message` | Prepare a message and generate a confirmation preview. |
 | `telegram_confirm_and_send` | Send a previously prepared message after confirmation. |
 
-### 5. Account Disconnection
+### 5. File and Image Operations
+
+| Tool | Description |
+|---|---|
+| `search_telegram_files` | Search for documents and images in a channel, private conversation, or Saved Messages. Supports file-type and date filters. |
+| `get_telegram_file` | Retrieve an original Telegram document or image using its message ID and chat identifier. |
+
+### 6. Saved Messages
+
+| Tool | Description |
+|---|---|
+| `saved_telegram_messages` | Retrieve, search, and save text messages or files in the user's Telegram Saved Messages. |
+
+The `saved_telegram_messages` tool supports four actions:
+
+- **get:** Retrieve recent messages from Saved Messages.
+- **search:** Search saved messages using a text query.
+- **save_text:** Save new text directly to Saved Messages.
+- **save_file:** Save a file by forwarding existing Telegram media or uploading a new file.
+
+File uploads use Base64-encoded data and support files up to 10 MB.
+
+### 7. Account Disconnection
 
 | Tool | Description |
 |---|---|
@@ -64,7 +90,7 @@ The server exposes 13 tools, organized into the following categories.
 
 ## Architecture
 
-The project uses a layered architecture to separate Telegram communication, authentication, session management, and database operations.
+The project uses a layered architecture to separate Telegram communication, authentication, session management, database operations, and tool execution.
 
 ```text
              AI Assistant / MCP Client
@@ -105,6 +131,7 @@ The project uses a layered architecture to separate Telegram communication, auth
 5. The session is encrypted and stored in Supabase PostgreSQL.
 6. Subsequent MCP requests retrieve the appropriate user's session and interact with Telegram.
 7. The server returns structured results to the AI assistant.
+8. The assistant can retrieve messages, search files, access Saved Messages, and perform other supported operations through the exposed MCP tools.
 
 ## Technology Stack
 
@@ -130,6 +157,7 @@ WorkOS AuthKit provides the authenticated user identity used to isolate Telegram
 **Telegram Authentication**
 
 Telethon handles Telegram authentication through:
+
 - Phone number verification.
 - One-time password (OTP).
 - Two-factor authentication (2FA), when enabled.
@@ -154,6 +182,53 @@ When a user requests disconnection:
 
 **Important:** Deleting the stored session does not delete the user's Telegram account, messages, contacts, channels, or conversation history from Telegram. The user can authenticate again to regain access to their existing Telegram data.
 
+## File and Image Management
+
+The MCP server provides additional functionality for accessing Telegram media.
+
+### Searching for Files
+
+The `search_telegram_files` tool allows users to search for documents and images in:
+
+- Telegram channels.
+- Private conversations.
+- Telegram Saved Messages.
+
+Search filters include:
+
+- File type: all, documents, or images.
+- Date range.
+- Result limit.
+
+The search examines recent messages within the tool's configured retrieval window.
+
+### Retrieving Files
+
+The `get_telegram_file` tool retrieves the original file or image using its Telegram message ID.
+
+It supports:
+- Documents such as PDF files.
+- Images shared as Telegram photos.
+- Images shared as document attachments.
+
+The tool returns file or image content through FastMCP rather than only returning message metadata.
+
+### Managing Saved Messages
+
+The `saved_telegram_messages` tool provides a unified interface for managing Telegram Saved Messages.
+
+Users can:
+
+- Retrieve recently saved messages.
+- Search saved messages.
+- Save new text.
+- Forward existing Telegram files into Saved Messages.
+- Upload new files into Saved Messages.
+
+This makes Saved Messages useful as a personal collection of information and files accessible through an AI assistant.
+
+**Note:** File upload currently supports a maximum size of 10 MB. New uploads are supplied as Base64-encoded file data.
+
 ## Project Structure
 
 The following is the high-level structure of the MCP application.
@@ -165,9 +240,13 @@ telegram_knowledge_assistant/
 │   ├── server.py
 │   │
 │   ├── core/
+│   │   ├── connection.py
 │   │   └── session_manager.py
 │   │
 │   ├── storage/
+│   │   ├── database.py
+│   │   ├── encryption.py
+│   │   ├── models.py
 │   │   └── repository.py
 │   │
 │   └── tools/
@@ -178,7 +257,7 @@ telegram_knowledge_assistant/
 └── README.md
 ```
 
-Additional database, encryption, configuration, and model files may be present in the repository.
+Additional configuration and supporting files may be present in the repository.
 
 ## Installation and Setup
 
@@ -194,9 +273,9 @@ Additional database, encryption, configuration, and model files may be present i
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/Siburajak98832/telegram_knowledge_assistant.git
+git clone https://github.com/Siburajak98832/Telegram_mcp_server.git
 
-cd telegram_knowledge_assistant
+cd Telegram_mcp_server
 ```
 
 ### 2. Create a Virtual Environment
@@ -323,8 +402,11 @@ The following functional checks were performed against the deployed MCP server:
 | Login status after logout | Return `not_authorized` | Passed |
 | Protected tool after logout | Block access to channel data | Passed |
 | Reauthentication | Reconnect and regain Telegram access | Passed |
+| MCP tool registration | Expose all 16 tools | Passed |
+| File search and retrieval | Search Telegram files and retrieve media | Implemented; further testing ongoing |
+| Saved Messages | Retrieve, search, and save text and files | Implemented; further testing ongoing |
 
-These results represent functional verification, not a production-scale load or performance benchmark.
+These results represent functional verification, not a production-scale load or performance benchmark. Newly added file and Saved Messages functionality should be considered implemented but not fully verified until end-to-end testing is complete.
 
 ## Future Improvements
 
@@ -337,14 +419,15 @@ Potential areas for further development include:
 - Better error handling and recovery for interrupted authentication.
 - Automated integration and security testing.
 - More granular access controls for individual Telegram operations.
+- Improved file search across larger message histories.
 
 ## Project Objective
 
 The goal of this project is to make Telegram accessible to AI assistants through a standardized interface.
 
-Instead of manually navigating Telegram to find channels, contacts, conversations, and messages, users can interact with their Telegram data through natural-language requests handled by MCP tools.
+Instead of manually navigating Telegram to find channels, contacts, conversations, messages, and shared files, users can interact with their Telegram data through natural-language requests handled by MCP tools.
 
-The project demonstrates the integration of **MCP, Telegram API automation, multi-user authentication, encrypted session persistence, and controlled communication workflows**.
+The project demonstrates the integration of **MCP, Telegram API automation, multi-user authentication, encrypted session persistence, file retrieval, Saved Messages management, and controlled communication workflows**.
 
 ---
 
