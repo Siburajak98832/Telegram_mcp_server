@@ -24,6 +24,15 @@ from telethon.tl.types import (
     DocumentAttributeAnimated,
     DocumentAttributeFilename,
 )
+# from telegram_mcp.storage.repository import reserve_upload_record
+from mcp.types import ImageContent, EmbeddedResource, BlobResourceContents
+from telegram_mcp.storage.repository import (
+    get_upload_record,
+    update_upload_status,
+    reserve_upload_record,
+)
+from telegram_mcp.storage.supabase_storage import download_file
+
 from telethon.tl.functions.contacts import GetContactsRequest
 
 from telegram_mcp.core.session_manager import TelegramSessionManager
@@ -32,9 +41,13 @@ from telegram_mcp.core.session_manager import TelegramSessionManager
 # Shared manager, with separate clients for separate account IDs.
 session_manager = TelegramSessionManager()
 
-# Pending confirmations are scoped by account ID and confirmation ID.
+# Text message confirmations
 pending_message_requests = {}
 pending_confirmation_locks = {}
+
+# File sending confirmations
+pending_file_requests = {}
+pending_file_confirmation_locks = {}
 
 
 def get_current_account_id():
@@ -76,6 +89,17 @@ def get_confirmation_lock(account_id, confirmation_id):
         pending_confirmation_locks[key] = asyncio.Lock()
 
     return pending_confirmation_locks[key]
+
+def get_file_confirmation_lock(account_id, confirmation_id):
+    """Get a lock for one user's file confirmation request."""
+
+    key = (account_id, confirmation_id)
+
+    if key not in pending_file_confirmation_locks:
+        pending_file_confirmation_locks[key] = asyncio.Lock()
+
+    return pending_file_confirmation_locks[key]
+
 
 
 async def get_telegram_me():
@@ -474,6 +498,317 @@ async def prepare_telegram_message(
             "telegram_confirm_and_send."
         ),
     }
+
+
+
+
+async def telegram_prepare_file(
+    upload_id: str,
+    recipient_id: int,
+    caption: str = "",
+):
+    """Prepare an uploaded file for sending to a saved Telegram contact."""
+
+    if recipient_id <= 0:
+        return {"error": "Invalid Telegram recipient ID."}
+
+    if len(caption) > 1024:
+        return {"error": "Caption cannot exceed 1024 characters."}
+
+    account_id = get_current_account_id()
+
+    # Retrieve an upload belonging to this account.
+    try:
+        upload = await asyncio.to_thread(
+            get_upload_record,
+            account_id,
+            upload_id,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    if upload is None:
+        return {"error": "Upload not found."}
+
+    if upload["status"] != "uploaded":
+        return {
+            "error": (
+                f"Upload cannot be used. "
+                f"Current status: {upload['status']}."
+            )
+        }
+
+    # Check upload expiry.
+    now = datetime.now(timezone.utc)
+    expires_at = upload["expires_at"]
+
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    if now >= expires_at:
+        await asyncio.to_thread(
+            update_upload_status,
+            account_id,
+            upload_id,
+            "expired",
+        )
+        return {
+            "error": "Upload has expired. Please upload the file again."
+        }
+
+    # Verify the recipient is a saved Telegram contact.
+    client = await session_manager.get_client(account_id)
+
+    result = await client(GetContactsRequest(hash=0))
+
+    contact_ids = {
+        contact.user_id for contact in result.contacts
+    }
+
+    if recipient_id not in contact_ids:
+        return {
+            "error": "Recipient is not a saved Telegram contact."
+        }
+
+    contact = next(
+        (
+            user for user in result.users
+            if user.id == recipient_id
+        ),
+        None,
+    )
+
+    if contact is None:
+        return {"error": "Could not resolve recipient."}
+
+    recipient_name = " ".join(
+        part for part in [
+            contact.first_name,
+            contact.last_name,
+        ]
+        if part
+    ) or contact.username or str(recipient_id)
+
+    # Reserve the upload by changing its status.
+    try:
+        reserved = await asyncio.to_thread(
+            reserve_upload_record,
+            account_id,
+            upload_id,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    if not reserved:
+        return {
+            "error": (
+                "This upload has already been reserved, expired, "
+                "or is no longer available."
+            )
+        }
+
+    # Create confirmation request.
+    confirmation_id = secrets.token_urlsafe(16)
+    confirmation_expires_at = (
+        datetime.now(timezone.utc) + timedelta(minutes=5)
+    )
+
+    pending_file_requests[(account_id, confirmation_id)] = {
+        "upload_id": upload_id,
+        "recipient_id": recipient_id,
+        "recipient_name": recipient_name,
+        "filename": upload["filename"],
+        "caption": caption,
+        "storage_path": upload["storage_path"],
+        "expires_at": confirmation_expires_at,
+        "status": "pending",
+    }
+
+    return {
+        "status": "awaiting_confirmation",
+        "confirmation_id": confirmation_id,
+        "recipient": recipient_name,
+        "recipient_id": recipient_id,
+        "filename": upload["filename"],
+        "file_size": upload["file_size"],
+        "caption": caption,
+        "expires_at": confirmation_expires_at.isoformat(),
+        "expires_in_seconds": 300,
+        "instruction": (
+            "Show the recipient, filename and caption to the user. "
+            "Ask for explicit confirmation before calling "
+            "telegram_confirm_and_send_file."
+        ),
+    }
+
+
+
+async def telegram_confirm_and_send_file(confirmation_id: str):
+    """Send a prepared Telegram file after explicit confirmation."""
+
+    account_id = get_current_account_id()
+    key = (account_id, confirmation_id)
+
+    lock = get_file_confirmation_lock(account_id, confirmation_id)
+
+    async with lock:
+        request = pending_file_requests.get(key)
+
+        if request is None:
+            return {
+                "error": "Confirmation request not found or already processed."
+            }
+
+        if request["status"] != "pending":
+            return {
+                "error": "This confirmation request has already been processed."
+            }
+
+        now = datetime.now(timezone.utc)
+
+        if now >= request["expires_at"]:
+            request["status"] = "expired"
+
+            await asyncio.to_thread(
+                update_upload_status,
+                account_id,
+                request["upload_id"],
+                "expired",
+            )
+
+            return {
+                "error": "Confirmation expired. Please prepare the file again."
+            }
+
+        # Verify that the original upload is still valid.
+        upload = await asyncio.to_thread(
+            get_upload_record,
+            account_id,
+            request["upload_id"],
+        )
+
+        if upload is None:
+            request["status"] = "failed"
+            return {
+                "error": "Uploaded file record no longer exists."
+            }
+
+        if upload["status"] != "pending":
+            request["status"] = "failed"
+            return {
+                "error": "This uploaded file is no longer available."
+            }
+
+        upload_expires_at = upload["expires_at"]
+
+        if upload_expires_at.tzinfo is None:
+            upload_expires_at = upload_expires_at.replace(
+                tzinfo=timezone.utc
+            )
+
+        if now >= upload_expires_at:
+            request["status"] = "expired"
+
+            await asyncio.to_thread(
+                update_upload_status,
+                account_id,
+                request["upload_id"],
+                "expired",
+            )
+
+            return {
+                "error": "Uploaded file has expired. Please upload it again."
+            }
+
+        # Mark request as sending before contacting Telegram.
+        request["status"] = "sending"
+
+        await asyncio.to_thread(
+            update_upload_status,
+            account_id,
+            request["upload_id"],
+            "sending",
+        )
+
+        try:
+            # Download the file from private Supabase Storage.
+            file_data = await asyncio.to_thread(
+                download_file,
+                request["storage_path"],
+            )
+
+            if not file_data:
+                raise ValueError("Downloaded file is empty.")
+
+        except Exception as exc:
+            # Telegram has not been contacted yet.
+            request["status"] = "failed"
+
+            await asyncio.to_thread(
+                update_upload_status,
+                account_id,
+                request["upload_id"],
+                "failed",
+            )
+
+            return {
+                "status": "failed",
+                "error": f"Could not retrieve uploaded file: {exc}",
+            }
+
+        # Prepare the file for Telethon.
+        file_obj = BytesIO(file_data)
+        file_obj.name = request["filename"]
+
+        try:
+            client = await session_manager.get_client(account_id)
+
+            await client.send_file(
+                entity=request["recipient_id"],
+                file=file_obj,
+                caption=request["caption"] or None,
+            )
+
+        except Exception as exc:
+            # Telegram may or may not have accepted the file.
+            request["status"] = "unknown"
+
+            await asyncio.to_thread(
+                update_upload_status,
+                account_id,
+                request["upload_id"],
+                "unknown",
+            )
+
+            return {
+                "status": "unknown",
+                "filename": request["filename"],
+                "recipient": request["recipient_name"],
+                "message": (
+                    "The sending outcome is uncertain. "
+                    "Check the Telegram conversation manually. "
+                    "Do not retry this upload automatically."
+                ),
+                "error": str(exc),
+            }
+
+        # Telegram confirmed successful sending.
+        request["status"] = "sent"
+
+        await asyncio.to_thread(
+            update_upload_status,
+            account_id,
+            request["upload_id"],
+            "sent",
+        )
+
+        return {
+            "status": "sent",
+            "filename": request["filename"],
+            "recipient": request["recipient_name"],
+            "message": "File successfully sent through Telegram.",
+        }
+
 
 
 async def confirm_telegram_message(confirmation_id: str):
@@ -879,13 +1214,25 @@ async def telegram_search_files(
     return results
 
 
+
 async def telegram_get_file(
     message_id: int,
     channel_id: int = None,
     contact: str = None,
     saved_messages: bool = False,
 ):
-    """Retrieve an original Telegram document or image."""
+    """
+    Retrieve an original Telegram document or image.
+
+    Supported locations:
+    - Broadcast channels using channel_id.
+    - Private chats or contacts using contact.
+    - Telegram Saved Messages using saved_messages=True.
+
+    Returns:
+    - FastMCP Image for images.
+    - FastMCP File for documents.
+    """
 
     # Validate that exactly one target is provided.
     target_count = sum([
@@ -896,16 +1243,22 @@ async def telegram_get_file(
 
     if target_count != 1:
         raise ValueError(
-            "Provide exactly one target: channel_id, contact, or saved_messages=True."
+            "Provide exactly one target: channel_id, contact, "
+            "or saved_messages=True."
         )
 
     if message_id <= 0:
         raise ValueError("message_id must be a positive integer.")
 
-    if contact is not None and not contact.strip():
+    if contact is not None and (
+        not isinstance(contact, str) or not contact.strip()
+    ):
         raise ValueError("Contact cannot be empty.")
 
-    # Get the authenticated Telegram client.
+    if channel_id is not None and channel_id <= 0:
+        raise ValueError("Channel ID must be positive.")
+
+    # Get authenticated Telegram client.
     account_id = get_current_account_id()
     client = await session_manager.get_client(account_id)
 
@@ -917,18 +1270,26 @@ async def telegram_get_file(
         entity = await client.get_entity(channel_id)
 
         if not isinstance(entity, Channel) or not entity.broadcast:
-            raise ValueError("The supplied ID is not a broadcast channel.")
+            raise ValueError(
+                "The supplied ID is not a broadcast channel."
+            )
 
     else:
         entity = await client.get_entity(contact)
 
     # Retrieve the requested message.
-    message = await client.get_messages(entity, ids=message_id)
+    message = await client.get_messages(
+        entity,
+        ids=message_id,
+    )
 
     if not message:
-        raise ValueError("Message not found in the specified chat.")
+        raise ValueError(
+            "Message not found in the specified chat. "
+            "Check the message ID and target."
+        )
 
-    # Check whether the message contains supported media.
+    # Check supported media.
     media_type = get_media_type(message)
 
     if media_type not in ("photo", "document"):
@@ -940,21 +1301,23 @@ async def telegram_get_file(
 
     is_image = (
         media_type == "photo"
-        or (mime_type and mime_type.startswith("image/"))
+        or (
+            mime_type is not None
+            and mime_type.startswith("image/")
+        )
     )
 
-    # Determine the filename.
-    filename = (
-        message.file.name
-        if message.file and message.file.name
-        else f"telegram_photo_{message.id}.jpg"
-        if is_image
-        else f"telegram_file_{message.id}"
-    )
+    # Determine filename.
+    if message.file and message.file.name:
+        filename = message.file.name
+    elif is_image:
+        filename = f"telegram_photo_{message.id}.jpg"
+    else:
+        filename = f"telegram_file_{message.id}"
 
+    # Ensure filename has an extension.
     extension = Path(filename).suffix.lstrip(".").lower()
 
-    # Add an extension if the filename does not have one.
     if not extension:
         if is_image:
             extension = {
@@ -965,46 +1328,53 @@ async def telegram_get_file(
                 "image/bmp": "bmp",
                 "image/tiff": "tiff",
             }.get(mime_type, "jpg")
+        elif mime_type and "/" in mime_type:
+            extension = mime_type.split("/", 1)[1].lower()
         else:
             extension = "bin"
 
         filename = f"{filename}.{extension}"
 
-    # Download the original file bytes.
-    file_data = await client.download_media(message, file=bytes)
-
-    if not file_data:
-        raise ValueError("Telegram could not download this file.")
-
-    # Return images using FastMCP Image.
-    if is_image:
-        image_format = (
-            mime_type.split("/", 1)[1].lower()
-            if mime_type and mime_type.startswith("image/")
-            else extension
-        )
-
-        if image_format in ("jpg", "jpe"):
-            image_format = "jpeg"
-
-        return Image(
-            data=file_data,
-            format=image_format,
-        )
-
-    # Return documents using FastMCP File.
-    # Use the file extension instead of the complete MIME type.
-    file_format = Path(filename).suffix.lstrip(".").lower()
-
-    if not file_format and mime_type and "/" in mime_type:
-        file_format = mime_type.split("/", 1)[1].lower()
-
-    return File(
-        data=file_data,
-        format=file_format or "bin",
-        name=filename,
+    # Download original Telegram file bytes.
+    file_data = await client.download_media(
+        message,
+        file=bytes,
     )
 
+    if not file_data:
+        raise ValueError(
+            "Telegram could not download the requested file."
+        )
+
+    # Encode downloaded bytes for MCP content.
+    encoded_data = base64.b64encode(file_data).decode("utf-8")
+
+    # Return images as MCP ImageContent.
+    if is_image:
+        image_mime_type = (
+            mime_type
+            if mime_type and mime_type.startswith("image/")
+            else f"image/{extension}"
+        )
+
+        if image_mime_type == "image/jpg":
+            image_mime_type = "image/jpeg"
+
+        return ImageContent(
+            data=encoded_data,
+            mimeType=image_mime_type,
+        )
+
+    # Return documents as embedded binary resources.
+    file_mime_type = mime_type or "application/octet-stream"
+
+    return EmbeddedResource(
+        resource=BlobResourceContents(
+            uri=f"telegram://file/{message.id}/{filename}",
+            mimeType=file_mime_type,
+            blob=encoded_data,
+        )
+    )
 
 
 async def telegram_saved_messages(
